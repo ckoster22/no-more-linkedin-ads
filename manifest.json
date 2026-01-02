@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "No More LinkedIn Ads",
+  "version": "1.0.0",
+  "description": "Automatically hides sponsored and promoted posts from your LinkedIn feed",
+  "permissions": [
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://www.linkedin.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.linkedin.com/feed*",
+        "https://www.linkedin.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
+
