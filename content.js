@@ -5,29 +5,6 @@
     const hiddenElements = new WeakSet();
 
     /**
-     * Finds the parent container with class 'occludable-update' that contains a promoted post
-     * @param {Node} textNode - The text node containing "Promoted"
-     * @returns {HTMLElement|null} - The container element or null if not found
-     */
-    function findAdContainer(textNode) {
-        let element = textNode.parentElement;
-
-        while (element && element !== document.body) {
-            // Check if this element has the occludable-update class
-            if (element.classList && element.classList.contains('occludable-update')) {
-                // Ensure it's within the main feed area
-                const mainFeed = element.closest('main[aria-label*="Feed"]');
-                if (mainFeed) {
-                    return element;
-                }
-            }
-            element = element.parentElement;
-        }
-
-        return null;
-    }
-
-    /**
      * Hides a single ad container
      * @param {HTMLElement} container - The container element to hide
      */
@@ -41,53 +18,75 @@
     }
 
     /**
+     * Finds the visible parent container of a feed update element.
+     * LinkedIn uses display:contents on data-view-name elements, so we need the parent.
+     * @param {HTMLElement} element - The feed update element
+     * @returns {HTMLElement|null} - The visible container or null
+     */
+    function findVisibleContainer(element) {
+        let current = element.parentElement;
+        while (current && current !== document.body) {
+            const style = window.getComputedStyle(current);
+            // Find the first parent that's not display:contents and has actual height
+            if (style.display !== 'contents') {
+                return current;
+            }
+            current = current.parentElement;
+        }
+        return null;
+    }
+
+    /**
+     * Checks if an element contains a "Promoted" label
+     * @param {HTMLElement} element - The element to check
+     * @returns {boolean} - True if element contains a "Promoted" label
+     */
+    function hasPromotedLabel(element) {
+        // Look for "Promoted" text in p or span elements
+        // Matches: "Promoted", "Promoted by X", etc.
+        const textElements = element.querySelectorAll('p, span');
+        for (const el of textElements) {
+            const text = el.textContent.trim().toLowerCase();
+            if (text === 'promoted' || text.startsWith('promoted by ')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Scans the page for promoted posts and hides them
      */
     function hidePromotedPosts() {
-        // Primary method: Directly query occludable-update elements and check their content
-        // This is more reliable than walking text nodes
-        const allUpdates = document.querySelectorAll('.occludable-update');
-        allUpdates.forEach(update => {
-            // Skip if already hidden
-            if (hiddenElements.has(update)) {
-                return;
-            }
+        // Primary method: Find feed updates using data-view-name attribute
+        // This is more stable than class names which LinkedIn obfuscates
+        const feedUpdates = document.querySelectorAll('[data-view-name="feed-full-update"]');
 
-            // Check if this update contains "Promoted" text (case-insensitive)
-            const text = (update.textContent || '').toLowerCase();
-            if (text.includes('promoted')) {
-                // Ensure it's in the main feed
-                const mainFeed = update.closest('main[aria-label*="Feed"]');
-                if (mainFeed) {
-                    hideAd(update);
+        feedUpdates.forEach(update => {
+            if (hasPromotedLabel(update)) {
+                // The data-view-name element uses display:contents, so hide its visible parent
+                const container = findVisibleContainer(update);
+                if (container && !hiddenElements.has(container)) {
+                    // Verify we're in the main feed area
+                    const mainFeed = container.closest('main');
+                    if (mainFeed) {
+                        hideAd(container);
+                    }
                 }
             }
         });
 
-        // Secondary method: Find text nodes containing "Promoted" as fallback
-        const walker = document.createTreeWalker(
-            document.body,
-            NodeFilter.SHOW_TEXT,
-            null,
-            false
-        );
-
-        const promotedTextNodes = [];
-        let node;
-
-        while (node = walker.nextNode()) {
-            const text = node.textContent.trim().toLowerCase();
-            // Match "Promoted" text (case-insensitive)
-            if (text === 'promoted' || text.includes('promoted')) {
-                promotedTextNodes.push(node);
+        // Fallback: Also check for legacy occludable-update class
+        const legacyUpdates = document.querySelectorAll('.occludable-update');
+        legacyUpdates.forEach(update => {
+            if (hiddenElements.has(update)) {
+                return;
             }
-        }
-
-        // Process each promoted text node
-        promotedTextNodes.forEach(textNode => {
-            const container = findAdContainer(textNode);
-            if (container) {
-                hideAd(container);
+            if (hasPromotedLabel(update)) {
+                const mainFeed = update.closest('main');
+                if (mainFeed) {
+                    hideAd(update);
+                }
             }
         });
     }
@@ -126,8 +125,14 @@
                     mutation.addedNodes.forEach((node) => {
                         // Only process element nodes
                         if (node.nodeType === Node.ELEMENT_NODE) {
-                            // Check if it's a feed update or contains one
-                            if (node.classList && node.classList.contains('occludable-update')) {
+                            // Check if it's a feed update or contains one (new method)
+                            if (node.getAttribute && node.getAttribute('data-view-name') === 'feed-full-update') {
+                                shouldCheck = true;
+                            } else if (node.querySelector && node.querySelector('[data-view-name="feed-full-update"]')) {
+                                shouldCheck = true;
+                            }
+                            // Legacy check for occludable-update class
+                            else if (node.classList && node.classList.contains('occludable-update')) {
                                 shouldCheck = true;
                             } else if (node.querySelector && node.querySelector('.occludable-update')) {
                                 shouldCheck = true;
