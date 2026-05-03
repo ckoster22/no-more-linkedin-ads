@@ -1,195 +1,158 @@
 (function () {
     'use strict';
 
-    // Track already-hidden elements to avoid re-processing
-    const hiddenElements = new WeakSet();
+    // The only reliable signal that a feed post is an ad is that its
+    // ellipsis ("Open control menu") dropdown contains a "Hide ad" item.
+    // The menu is rendered on demand, so we have to open it to read it.
+    //
+    // Strategy: for each post we haven't checked, programmatically click
+    // its ellipsis button, watch for nodes added to the DOM, look for
+    // "Hide ad" text in them, then close the menu (Escape + toggle click).
+    // While probing we add a body class so a CSS rule can hide menus that
+    // pop up, keeping the flash off-screen.
 
-    /**
-     * Hides a single ad container
-     * @param {HTMLElement} container - The container element to hide
-     */
-    function hideAd(container) {
-        if (!container || hiddenElements.has(container)) {
-            return;
-        }
+    const probedButtons = new WeakSet();
+    const hiddenPosts = new WeakSet();
+    const HIDE_AD_RE = /\bhide ad\b/i;
+    const MENU_OPEN_WAIT_MS = 80;
+    const MENU_CLOSE_WAIT_MS = 30;
 
-        container.style.display = 'none';
-        hiddenElements.add(container);
+    const ELLIPSIS_SELECTOR = 'button[aria-label^="Open control menu"]';
+
+    injectMenuSuppressionStyle();
+
+    let probeChain = Promise.resolve();
+
+    function injectMenuSuppressionStyle() {
+        const style = document.createElement('style');
+        style.textContent = `
+            body.nmla-probing [role="menu"],
+            body.nmla-probing [class*="artdeco-dropdown__content"],
+            body.nmla-probing [class*="dropdown"][class*="open"] {
+                visibility: hidden !important;
+                pointer-events: none !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
     }
 
-    /**
-     * Finds the visible parent container of a feed update element.
-     * LinkedIn uses display:contents on data-view-name elements, so we need the parent.
-     * @param {HTMLElement} element - The feed update element
-     * @returns {HTMLElement|null} - The visible container or null
-     */
-    function findVisibleContainer(element) {
-        let current = element.parentElement;
-        while (current && current !== document.body) {
-            const style = window.getComputedStyle(current);
-            // Find the first parent that's not display:contents and has actual height
-            if (style.display !== 'contents') {
-                return current;
-            }
-            current = current.parentElement;
+    function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function findPostContainer(node) {
+        let el = node.parentElement;
+        while (el && el !== document.body) {
+            if (el.getAttribute('role') === 'listitem') return el;
+            el = el.parentElement;
         }
         return null;
     }
 
-    /**
-     * Checks if an element contains a "Promoted" label
-     * @param {HTMLElement} element - The element to check
-     * @returns {boolean} - True if element contains a "Promoted" label
-     */
-    function hasPromotedLabel(element) {
-        // Look for "Promoted" text in p or span elements
-        // Matches: "Promoted", "Promoted by X", etc.
-        const textElements = element.querySelectorAll('p, span');
-        for (const el of textElements) {
-            const text = el.textContent.trim().toLowerCase();
-            if (text === 'promoted' || text.startsWith('promoted by ')) {
-                return true;
-            }
-        }
-        return false;
+    function hidePost(container) {
+        if (!container || hiddenPosts.has(container)) return;
+        container.style.setProperty('display', 'none', 'important');
+        hiddenPosts.add(container);
     }
 
-    /**
-     * Scans the page for promoted posts and hides them
-     */
-    function hidePromotedPosts() {
-        // Primary method: Find feed updates using data-view-name attribute
-        // This is more stable than class names which LinkedIn obfuscates
-        const feedUpdates = document.querySelectorAll('[data-view-name="feed-full-update"]');
+    function userHasMenuOpen() {
+        // Don't probe while the user has their own menu open elsewhere.
+        const open = document.querySelector(`${ELLIPSIS_SELECTOR}[aria-expanded="true"]`);
+        return !!open;
+    }
 
-        feedUpdates.forEach(update => {
-            if (hasPromotedLabel(update)) {
-                // The data-view-name element uses display:contents, so hide its visible parent
-                const container = findVisibleContainer(update);
-                if (container && !hiddenElements.has(container)) {
-                    // Verify we're in the main feed area
-                    const mainFeed = container.closest('main');
-                    if (mainFeed) {
-                        hideAd(container);
+    async function probeButton(button) {
+        if (probedButtons.has(button) || !button.isConnected) return;
+        if (userHasMenuOpen()) return; // try again on the next scan
+
+        const post = findPostContainer(button);
+        if (!post) {
+            probedButtons.add(button);
+            return;
+        }
+
+        let foundHideAd = false;
+        const observer = new MutationObserver((mutations) => {
+            if (foundHideAd) return;
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    if (HIDE_AD_RE.test(node.textContent || '')) {
+                        foundHideAd = true;
+                        return;
                     }
                 }
             }
         });
+        observer.observe(document.body, { childList: true, subtree: true });
 
-        // Fallback: Also check for legacy occludable-update class
-        const legacyUpdates = document.querySelectorAll('.occludable-update');
-        legacyUpdates.forEach(update => {
-            if (hiddenElements.has(update)) {
-                return;
+        document.body.classList.add('nmla-probing');
+
+        try {
+            button.click();
+            await sleep(MENU_OPEN_WAIT_MS);
+
+            if (foundHideAd) {
+                hidePost(post);
             }
-            if (hasPromotedLabel(update)) {
-                const mainFeed = update.closest('main');
-                if (mainFeed) {
-                    hideAd(update);
+
+            // Close the menu. Try Escape first (least disruptive); fall
+            // back to toggling the button if it's still expanded.
+            document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true,
+            }));
+            await sleep(MENU_CLOSE_WAIT_MS);
+            if (button.isConnected && button.getAttribute('aria-expanded') === 'true') {
+                button.click();
+                await sleep(MENU_CLOSE_WAIT_MS);
+            }
+        } finally {
+            observer.disconnect();
+            document.body.classList.remove('nmla-probing');
+            probedButtons.add(button);
+        }
+    }
+
+    function enqueue(button) {
+        probeChain = probeChain.then(() => probeButton(button)).catch(() => {});
+    }
+
+    function scan(root = document) {
+        const buttons = root.querySelectorAll(ELLIPSIS_SELECTOR);
+        buttons.forEach((b) => {
+            if (!probedButtons.has(b)) enqueue(b);
+        });
+    }
+
+    // Watch for new posts being added to the feed.
+    const feedObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+            for (const node of m.addedNodes) {
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                if (node.matches?.(ELLIPSIS_SELECTOR)) {
+                    enqueue(node);
+                } else if (node.querySelectorAll) {
+                    scan(node);
                 }
             }
-        });
-    }
-
-    /**
-     * Initial scan when page loads
-     */
-    function initialScan() {
-        // Run immediately
-        hidePromotedPosts();
-
-        // Also run after delays to catch dynamically loaded content
-        setTimeout(() => {
-            hidePromotedPosts();
-        }, 500);
-
-        setTimeout(() => {
-            hidePromotedPosts();
-        }, 1500);
-
-        setTimeout(() => {
-            hidePromotedPosts();
-        }, 3000);
-    }
-
-    /**
-     * Sets up MutationObserver to watch for dynamically loaded content
-     */
-    function setupObserver() {
-        const observer = new MutationObserver((mutations) => {
-            let shouldCheck = false;
-
-            mutations.forEach((mutation) => {
-                // Check if new nodes were added
-                if (mutation.addedNodes.length > 0) {
-                    mutation.addedNodes.forEach((node) => {
-                        // Only process element nodes
-                        if (node.nodeType === Node.ELEMENT_NODE) {
-                            // Check if it's a feed update or contains one (new method)
-                            if (node.getAttribute && node.getAttribute('data-view-name') === 'feed-full-update') {
-                                shouldCheck = true;
-                            } else if (node.querySelector && node.querySelector('[data-view-name="feed-full-update"]')) {
-                                shouldCheck = true;
-                            }
-                            // Legacy check for occludable-update class
-                            else if (node.classList && node.classList.contains('occludable-update')) {
-                                shouldCheck = true;
-                            } else if (node.querySelector && node.querySelector('.occludable-update')) {
-                                shouldCheck = true;
-                            }
-                        }
-                    });
-                }
-            });
-
-            if (shouldCheck) {
-                // Debounce: wait a bit before checking to avoid excessive scans
-                setTimeout(() => {
-                    hidePromotedPosts();
-                }, 300);
-            }
-        });
-
-        // Start observing the document body for changes
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true
-        });
-    }
-
-    // Run initial scan
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => {
-            initialScan();
-            setupObserver();
-        });
-    } else {
-        initialScan();
-        setupObserver();
-    }
-
-    // Periodic check to catch any ads that might be missed
-    setInterval(() => {
-        hidePromotedPosts();
-    }, 2000);
-
-    // Also run on navigation (LinkedIn uses client-side routing)
-    let lastUrl = location.href;
-    const navigationObserver = new MutationObserver(() => {
-        const url = location.href;
-        if (url !== lastUrl) {
-            lastUrl = url;
-            // Re-scan after navigation (WeakSet will naturally handle removed elements)
-            setTimeout(() => {
-                hidePromotedPosts();
-            }, 500);
-            setTimeout(() => {
-                hidePromotedPosts();
-            }, 1500);
         }
     });
+    feedObserver.observe(document.body, { childList: true, subtree: true });
 
-    navigationObserver.observe(document, { subtree: true, childList: true });
+    // Initial scan once the DOM is ready.
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => scan());
+    } else {
+        scan();
+    }
 
+    // LinkedIn uses client-side routing; rescan when the URL changes.
+    let lastUrl = location.href;
+    setInterval(() => {
+        if (location.href !== lastUrl) {
+            lastUrl = location.href;
+            setTimeout(scan, 500);
+            setTimeout(scan, 1500);
+        }
+    }, 1000);
 })();
-
